@@ -185,6 +185,8 @@ function post(msg) {
 function formatArgs(args) {
     return args.map((a) => {
         if (typeof a === 'string') return a;
+        if (a instanceof Error) return a.stack || a.message || String(a);
+        if (a && typeof a === 'object' && typeof a.message === 'string') return a.stack || a.message;
         try { return JSON.stringify(a); } catch { return String(a); }
     }).join(' ');
 }

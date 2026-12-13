@@ -1,5 +1,7 @@
 node_modules
 dist
+.py-runtime
+.venv
 .env
 .idea
 *.zip

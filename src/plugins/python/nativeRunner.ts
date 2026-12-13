@@ -6,6 +6,7 @@ import nodeFs from 'node:fs'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import {fileURLToPath} from 'node:url'
 import {env} from '../../config/env.js'
 import type {GatewayModuleBundle} from '../../database/mongo.js'
 import {normalizePkgName, STDLIB_IGNORED} from '../pyodideTransport.js'
@@ -117,14 +118,20 @@ export function findPythonExecutable(): string | null {
         return detectedPythonBin
     }
 
+    const currentDir = path.dirname(fileURLToPath(import.meta.url))
+    const projectRoot = path.resolve(currentDir, '../../..')
     const envBin = String(process.env.PYTHON_BIN || '').trim()
     const venvCandidates = process.platform === 'win32'
         ? [
             path.resolve(process.cwd(), '.venv', 'Scripts', 'python.exe'),
+            path.resolve(projectRoot, '.venv', 'Scripts', 'python.exe'),
         ]
         : [
             '/opt/moloflow-py/bin/python',
+            path.resolve(process.cwd(), '.py-runtime', 'python', 'bin', 'python3'),
+            path.resolve(projectRoot, '.py-runtime', 'python', 'bin', 'python3'),
             path.resolve(process.cwd(), '.venv', 'bin', 'python'),
+            path.resolve(projectRoot, '.venv', 'bin', 'python'),
             '/usr/bin/python3',
         ]
     const defaults = process.platform === 'win32'
