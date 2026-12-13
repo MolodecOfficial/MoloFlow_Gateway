@@ -33,6 +33,15 @@ import {
     readProcessRssMb,
 } from './python/nativeRunner.js'
 import {GATEWAY_PYODIDE_BOOTSTRAP} from './python/pyodideBootstrap.js'
+import {
+    getSharedHostRssMb,
+    isSharedHostRunning,
+    pingSharedHostAliveKeys,
+    shutdownSharedHost,
+    startBotInSharedHost,
+    stopBotInSharedHost,
+    triggerSharedHostGc,
+} from './python/sharedNativeHost.js'
 
 try {
     const origPromisesWriteFile = nodeFs.promises.writeFile
@@ -57,7 +66,7 @@ export interface ManagedPythonBot {
     moduleId: string
     name: string
     slug: string
-    engine: 'native-python' | 'node-pyodide'
+    engine: 'native-python' | 'native-python-shared' | 'node-pyodide'
     status: 'starting' | 'running' | 'stopped' | 'error'
     pid?: number
     memoryMb: number | null
@@ -544,7 +553,9 @@ export async function startGatewayPythonBot(
         const prev = activeBots.get(key)
         const now = Date.now()
         const pythonBin = findPythonExecutable()
-        const engine: 'native-python' | 'node-pyodide' = pythonBin ? 'native-python' : 'node-pyodide'
+        const engine: 'native-python' | 'native-python-shared' | 'node-pyodide' = pythonBin
+            ? (env.GATEWAY_PYTHON_SHARED_HOST ? 'native-python-shared' : 'native-python')
+            : 'node-pyodide'
         const runId = crypto.randomUUID()
 
         const restartTimestamps = (prev?.restartTimestamps || []).filter(t => now - t < 10 * 60 * 1000)
@@ -574,7 +585,63 @@ export async function startGatewayPythonBot(
         await acquireBotLock(key, runId)
 
         try {
-            if (engine === 'native-python' && pythonBin) {
+            if (engine === 'native-python-shared' && pythonBin) {
+                const {workDir, entryFile} = await prepareNativeWorkspace(bundle, entryOverride)
+                const depsDir = await installNativeDependencies(pythonBin, workDir, bundle.dependencies, m => pushBotLog(bot, m))
+                const dbToken = createInternalDbToken(bundle.enterpriseId, bundle.moduleId)
+                const moduleEnv = extractModuleEnv(bundle.files)
+
+                const started = await startBotInSharedHost(
+                    pythonBin,
+                    {
+                        botKey: key,
+                        runId,
+                        enterpriseId: bundle.enterpriseId,
+                        workDir,
+                        entryFile,
+                        depsDir,
+                        dbToken,
+                        apiUrl: `http://127.0.0.1:${env.PORT}`,
+                        env: moduleEnv,
+                    },
+                    {
+                        onLog: (line) => pushBotLog(bot, line),
+                        onExit: (exitedRunId, reason) => {
+                            if (activeBots.get(key)?.runId !== exitedRunId) return
+                            if (bot.manuallyStopped || reason === 'stopped') {
+                                bot.status = 'stopped'
+                                return
+                            }
+                            if (reason === 'no_entry') {
+                                bot.status = 'error'
+                                bot.lastError = 'no_entry'
+                                bot.lastErrorAt = Date.now()
+                                return
+                            }
+                            bot.status = 'error'
+                            bot.lastError = reason
+                            bot.lastErrorAt = Date.now()
+                            scheduleBotRevive(bundle.enterpriseId, bundle.moduleId, slug, entryOverride, reason)
+                        },
+                    }
+                )
+
+                if (!started.ok) {
+                    throw new Error('Shared Python host не смог запустить бота')
+                }
+
+                bot.pid = started.pid
+                bot.status = 'running'
+                bot.lastHeartbeat = Date.now()
+
+                gwEvent({
+                    level: 'INFO',
+                    scope: `Bot:${slug}`,
+                    event: isRestart ? 'py_bot_revived' : 'py_bot_started',
+                    message: `${isRestart ? 'Перезапущен' : 'Запущен'} Python-бот «${bundle.name}» (native-python-shared, pid ${started.pid})`,
+                    meta: {engine, pid: started.pid},
+                })
+            } else if (engine === 'native-python' && pythonBin) {
                 const {workDir, entryFile} = await prepareNativeWorkspace(bundle, entryOverride)
                 const depsDir = await installNativeDependencies(pythonBin, workDir, bundle.dependencies, m => pushBotLog(bot, m))
                 const dbToken = createInternalDbToken(bundle.enterpriseId, bundle.moduleId)
@@ -712,7 +779,9 @@ export async function stopGatewayPythonBot(
 
     await releaseBotLock(key, bot.runId)
 
-    if (bot.engine === 'native-python') {
+    if (bot.engine === 'native-python-shared') {
+        await stopBotInSharedHost(key)
+    } else if (bot.engine === 'native-python') {
         const proc = bot.process
         bot.process = undefined
         await killChildProcessGracefully(proc, 3500)
@@ -780,6 +849,7 @@ export async function stopAllGatewayBots(reason = 'остановка инста
     }
     abortBotHttpRequests()
     closeBotWebSockets()
+    await shutdownSharedHost()
     if (count > 0) {
         gwLog('INFO', 'Gateway', `Остановлено Python-ботов (${reason}): ${count}`)
     }
@@ -925,6 +995,7 @@ export function getAllGatewayBotsSummary() {
     let starting = 0
     let errored = 0
     let childrenRssMb = 0
+    let countedSharedHost = false
 
     for (const bot of activeBots.values()) {
         if (bot.status === 'running') running++
@@ -932,6 +1003,12 @@ export function getAllGatewayBotsSummary() {
         else if (bot.status === 'error') errored++
         if (bot.engine === 'native-python' && typeof bot.memoryMb === 'number') {
             childrenRssMb += bot.memoryMb
+        } else if (bot.engine === 'native-python-shared' && !countedSharedHost) {
+            const sharedMb = getSharedHostRssMb()
+            if (typeof sharedMb === 'number') {
+                childrenRssMb += sharedMb
+                countedSharedHost = true
+            }
         }
     }
 
@@ -949,6 +1026,17 @@ export async function checkActiveBotsInMemory(): Promise<{ childrenRssMb: number
     let childrenRssMb = 0
     let usesPyodide = false
     let alivePyKeys: Set<string> | null = null
+    let aliveSharedKeys: Set<string> | null = null
+    let countedSharedHost = false
+
+    if (isSharedHostRunning()) {
+        aliveSharedKeys = await pingSharedHostAliveKeys()
+        const sharedRss = getSharedHostRssMb()
+        if (sharedRss) {
+            childrenRssMb += sharedRss
+            countedSharedHost = true
+        }
+    }
 
     if (pyodideInstancePromise) {
         try {
@@ -971,7 +1059,24 @@ export async function checkActiveBotsInMemory(): Promise<{ childrenRssMb: number
     for (const bot of [...activeBots.values()]) {
         if (bot.manuallyStopped) continue
 
-        if (bot.engine === 'native-python') {
+        if (bot.engine === 'native-python-shared') {
+            if (bot.status === 'running') {
+                if (!countedSharedHost && isSharedHostRunning()) {
+                    const sharedRss = getSharedHostRssMb()
+                    if (sharedRss) {
+                        childrenRssMb += sharedRss
+                        countedSharedHost = true
+                    }
+                }
+                bot.memoryMb = getSharedHostRssMb()
+                if (!isSharedHostRunning() || (aliveSharedKeys && !aliveSharedKeys.has(bot.key))) {
+                    bot.status = 'error'
+                    bot.lastError = 'Задача бота в общем Python-процессе завершилась'
+                    bot.lastErrorAt = now
+                    scheduleBotRevive(bot.enterpriseId, bot.moduleId, bot.slug, bot.entryOverride, bot.lastError)
+                }
+            }
+        } else if (bot.engine === 'native-python') {
             if (bot.status === 'running') {
                 const alive = Boolean(bot.process && bot.process.exitCode === null && !bot.process.killed)
                 if (!alive) {
@@ -1029,6 +1134,7 @@ export async function checkActiveBotsInMemory(): Promise<{ childrenRssMb: number
 
 export async function trimPyodideMemory(): Promise<void> {
     clearPyodideResolverCaches()
+    await triggerSharedHostGc()
     if (pyodideInstancePromise) {
         try {
             const py = await pyodideInstancePromise

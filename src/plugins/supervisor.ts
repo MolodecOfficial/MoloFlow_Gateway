@@ -148,6 +148,7 @@ async function watchdogTick() {
             }
 
             ;(globalThis as any).gc?.()
+            await trimPyodideMemory()
             const afterGc = getMemorySnapshot(childrenRssMb)
             if (afterGc.limitMb && afterGc.totalRssMb / afterGc.limitMb >= 0.94) {
                 const restartedBot = await restartHeaviestNativeBot(
@@ -285,7 +286,8 @@ export async function startSupervisor(opts: { closeServer?: () => Promise<void> 
         : 'без лимита контейнера'
 
     const pyBin = findPythonExecutable()
-    const pyLabel = pyBin ? `native-python (${pyBin})` : 'node-pyodide (fallback — установите Python 3 / Dockerfile)'
+    const pyMode = env.GATEWAY_PYTHON_SHARED_HOST ? 'native-python-shared' : 'native-python'
+    const pyLabel = pyBin ? `${pyMode} (${pyBin})` : 'node-pyodide (fallback — установите Python 3 / Dockerfile)'
     const botFilter = getBotFilterSummary()
     const filterParts: string[] = []
     if (botFilter.onlySlugs.length) filterParts.push(`only=${botFilter.onlySlugs.join(',')}`)

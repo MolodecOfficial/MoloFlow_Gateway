@@ -1,16 +1,16 @@
 // src/app.ts
 import Fastify from 'fastify'
 import cors from '@fastify/cors'
-import {env, getBotFilterSummary} from './config/env.js'
-import {checkMongoHealth} from './database/mongo.js'
-import {verifyPublishKey} from './plugins/auth.js'
-import {ensureGatewayJsBotsAlive} from './plugins/jsBotManager.js'
-import {isBotLeader} from './plugins/leader.js'
-import {findPythonExecutable, isInitialBootCompleted, triggerBackgroundReconcile} from './plugins/pythonManager.js'
-import {getCombinedBotsSummary, getDiagnosticsReport, getSupervisorInfo} from './plugins/supervisor.js'
-import {molodbRoutes} from './routes/molodb.js'
-import {publicRoutes} from './routes/public.js'
-import {publishRoutes} from './routes/publish.js'
+import { env, getBotFilterSummary } from './config/env.js'
+import { checkMongoHealth } from './database/mongo.js'
+import { verifyPublishKey } from './plugins/auth.js'
+import { ensureGatewayJsBotsAlive } from './plugins/jsBotManager.js'
+import { isBotLeader } from './plugins/leader.js'
+import { findPythonExecutable, isInitialBootCompleted, triggerBackgroundReconcile } from './plugins/pythonManager.js'
+import { getCombinedBotsSummary, getDiagnosticsReport, getSupervisorInfo } from './plugins/supervisor.js'
+import { molodbRoutes } from './routes/molodb.js'
+import { publicRoutes } from './routes/public.js'
+import { publishRoutes } from './routes/publish.js'
 
 export interface CreateAppOptions {
     allowBotRuntime?: boolean
@@ -31,7 +31,7 @@ export async function createApp(options: CreateAppOptions = {}) {
     })
 
     await app.register(molodbRoutes)
-    await app.register(publishRoutes, {allowBotRuntime})
+    await app.register(publishRoutes, { allowBotRuntime })
     await app.register(publicRoutes)
 
     app.get('/health', async (_req, reply) => {
@@ -79,8 +79,11 @@ export async function createApp(options: CreateAppOptions = {}) {
             instance: supervisor.instanceId,
             role: supervisor.role,
             runtime: {
-                pythonEngine: pyBin ? 'native-python' : 'node-pyodide',
+                pythonEngine: pyBin
+                    ? (env.GATEWAY_PYTHON_SHARED_HOST ? 'native-python-shared' : 'native-python')
+                    : 'node-pyodide',
                 pythonBin: pyBin,
+                sharedPythonHost: env.GATEWAY_PYTHON_SHARED_HOST,
                 cacheDir: env.GATEWAY_CACHE_DIR,
                 botFilter: getBotFilterSummary(),
             },
@@ -93,7 +96,7 @@ export async function createApp(options: CreateAppOptions = {}) {
     app.get('/health/diagnostics', async (request, reply) => {
         const token = request.headers['x-gateway-publish-key']
         if (!verifyPublishKey(token)) {
-            return reply.code(401).send({success: false, error: 'Unauthorized'})
+            return reply.code(401).send({ success: false, error: 'Unauthorized' })
         }
         return {
             success: true,

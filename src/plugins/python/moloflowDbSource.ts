@@ -32,12 +32,22 @@ class Collection:
                 return ent_map[bot_k]
         return self._client.enterprise or os.environ.get("MOLO_ENTERPRISE_ID", "")
 
+    def _resolve_token(self):
+        main_mod = sys.modules.get("__main__")
+        ctx_var = getattr(main_mod, "_CURRENT_BOT_KEY", None)
+        tok_map = getattr(main_mod, "_BOT_DB_TOKENS", None)
+        if ctx_var is not None and isinstance(tok_map, dict):
+            bot_k = ctx_var.get("")
+            if bot_k and tok_map.get(bot_k):
+                return tok_map[bot_k]
+        return os.environ.get("MOLO_DB_TOKEN", "") or self._client.token
+
     def _http_sync(self, body):
         import urllib.request
         from urllib.parse import quote
 
         url = (os.environ.get("MOLO_API_URL") or self._client.url or "http://127.0.0.1:4000").rstrip("/")
-        token = os.environ.get("MOLO_DB_TOKEN", "") or self._client.token
+        token = self._resolve_token()
         ent = self._resolve_enterprise()
         if not ent:
             raise MoloDBError("MOLO_ENTERPRISE_ID не задан")

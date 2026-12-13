@@ -1,8 +1,8 @@
 import dotenv from 'dotenv'
 import os from 'node:os'
 import path from 'node:path'
-import {fileURLToPath} from 'node:url'
-import {z} from 'zod'
+import { fileURLToPath } from 'node:url'
+import { z } from 'zod'
 
 const currentDir = path.dirname(fileURLToPath(import.meta.url))
 const envPath = path.resolve(currentDir, '../../.env')
@@ -60,6 +60,8 @@ const schema = z.object({
 
     // Движок, кэш зависимостей и память (0 = автоопределение лимита из cgroup)
     GATEWAY_PYTHON_ENGINE: z.enum(['auto', 'native', 'pyodide']).default('auto'),
+    // true = все Python-боты работают в 1 общем нативном процессе (экономия ~160 МБ RAM на каждого бота)
+    GATEWAY_PYTHON_SHARED_HOST: boolFromEnv(true),
     GATEWAY_CACHE_DIR: z.string().trim().min(1).default(defaultCacheDir),
     GATEWAY_PREBAKED_NPM_DIR: z.string().trim().default('/opt/moloflow-npm'),
     GATEWAY_MEMORY_LIMIT_MB: z.coerce.number().int().min(0).default(0),
@@ -110,11 +112,11 @@ export function shouldRunBotOnThisInstance(enterpriseId: string, slug: string): 
     }
     return true
 }
-
+// 123
 export function getBotFilterSummary() {
     return {
         onlySlugs: env.GATEWAY_BOT_SLUGS,
         excludeSlugs: env.GATEWAY_EXCLUDE_SLUGS,
         onlyEnterprises: env.GATEWAY_ENTERPRISE_IDS,
     }
-}
+} 
