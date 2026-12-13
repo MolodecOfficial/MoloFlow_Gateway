@@ -5,6 +5,7 @@ services:
     container_name: moloflow-gateway
     env_file: .env
     environment:
+      PORT: 4000
       GATEWAY_INSTANCE_NAME: ${GATEWAY_INSTANCE_NAME:-vps}
       GATEWAY_MEMORY_LIMIT_MB: 900
       BOT_MAX_MEMORY_MB: 350

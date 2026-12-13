@@ -34,6 +34,14 @@ export async function createApp(options: CreateAppOptions = {}) {
     await app.register(publishRoutes, { allowBotRuntime })
     await app.register(publicRoutes)
 
+    app.get('/', async () => ({
+        success: true,
+        service: 'MoloFlow Gateway',
+        status: 'ok',
+        uptime: Math.floor(process.uptime()),
+        health: '/health',
+    }))
+
     app.get('/health', async (_req, reply) => {
         if (allowBotRuntime && isBotLeader()) {
             triggerBackgroundReconcile()

@@ -26,19 +26,24 @@ COPY tsconfig.json ./
 COPY scripts ./scripts
 COPY src ./src
 
-RUN npm run build && npm prune --omit=dev
+RUN npm run build && npm prune --omit=dev \
+    && chown -R node:node /app /opt/moloflow-py /opt/moloflow-npm
 
+USER node
+
+ENV HOME=/home/node
 ENV NODE_ENV=production
 ENV HOST=0.0.0.0
-ENV PORT=4000
+ENV PORT=7860
 ENV PYTHON_BIN=/opt/moloflow-py/bin/python
 ENV GATEWAY_PYTHON_ENGINE=auto
+ENV GATEWAY_PYTHON_SHARED_HOST=true
 ENV GATEWAY_CLUSTER_MODE=false
 ENV GATEWAY_PREBAKED_NPM_DIR=/opt/moloflow-npm
-ENV NODE_OPTIONS="--expose-gc --max-old-space-size=160"
+ENV NODE_OPTIONS="--expose-gc --max-old-space-size=256"
 ENV PIP_DISABLE_PIP_VERSION_CHECK=1
 ENV PIP_NO_CACHE_DIR=1
 
-EXPOSE 4000
+EXPOSE 7860
 
-CMD ["node", "--expose-gc", "--max-old-space-size=160", "dist/server.js"]
+CMD ["node", "--expose-gc", "--max-old-space-size=256", "dist/server.js"]
