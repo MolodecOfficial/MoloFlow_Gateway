@@ -580,12 +580,14 @@ export async function startGatewayPythonBot(
                 const dbToken = createInternalDbToken(bundle.enterpriseId, bundle.moduleId)
                 const moduleEnv = extractModuleEnv(bundle.files)
 
-                const child = spawn(pythonBin, ['-u', '_molo_runner.py'], {
+                const child = spawn(pythonBin, ['-u', '-O', '_molo_runner.py'], {
                     cwd: workDir,
                     env: {
                         ...process.env,
                         ...moduleEnv,
                         PYTHONUNBUFFERED: '1',
+                        PYTHONOPTIMIZE: '1',
+                        MALLOC_ARENA_MAX: '2',
                         MOLO_DEPS_DIR: depsDir,
                         MOLO_ENTRY_FILE: entryFile,
                         MOLO_IS_DAEMON: '1',
@@ -983,7 +985,8 @@ export async function checkActiveBotsInMemory(): Promise<{ childrenRssMb: number
                 bot.memoryMb = rss
                 if (rss) {
                     childrenRssMb += rss
-                    if (env.BOT_MAX_MEMORY_MB > 0 && rss > env.BOT_MAX_MEMORY_MB) {
+                    const uptimeMs = now - bot.startedAt
+                    if (env.BOT_MAX_MEMORY_MB > 0 && uptimeMs > 120_000 && rss > env.BOT_MAX_MEMORY_MB) {
                         gwEvent({
                             level: 'WARN',
                             scope: `Bot:${bot.slug}`,
@@ -1042,9 +1045,12 @@ export async function trimPyodideMemory(): Promise<void> {
 }
 
 export async function restartHeaviestNativeBot(reason = 'лимит памяти'): Promise<boolean> {
+    const now = Date.now()
     let heaviest: ManagedPythonBot | null = null
     for (const bot of activeBots.values()) {
         if (bot.engine !== 'native-python' || bot.status !== 'running') continue
+        // Не перезапускаем бота в первые 2 минуты после старта
+        if (now - bot.startedAt < 120_000) continue
         const rss = readProcessRssMb(bot.pid) ?? bot.memoryMb ?? 0
         bot.memoryMb = rss
         if (!heaviest || rss > (heaviest.memoryMb ?? 0)) {

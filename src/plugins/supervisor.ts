@@ -73,14 +73,33 @@ export function getEffectiveMemoryLimitMb(): number {
         : (detectContainerMemoryLimitMb() ?? 0)
 }
 
+export function readContainerMemoryUsageMb(): number | null {
+    if (process.platform !== 'linux') return null
+    for (const file of ['/sys/fs/cgroup/memory.current', '/sys/fs/cgroup/memory/memory.usage_in_bytes']) {
+        try {
+            const raw = nodeFs.readFileSync(file, 'utf8').trim()
+            if (!raw) continue
+            const bytes = Number(raw)
+            if (Number.isFinite(bytes) && bytes > 0) {
+                return mb(bytes)
+            }
+        } catch {
+            // ignore
+        }
+    }
+    return null
+}
+
 export function getMemorySnapshot(childrenRssMb = 0) {
     const m = process.memoryUsage()
     const nodeRssMb = mb(m.rss)
     const limitMb = getEffectiveMemoryLimitMb()
-    const totalRssMb = nodeRssMb + childrenRssMb
+    const cgroupMb = readContainerMemoryUsageMb()
+    const totalRssMb = cgroupMb ?? (nodeRssMb + childrenRssMb)
     return {
         nodeRssMb,
         childrenRssMb,
+        cgroupMb,
         totalRssMb,
         heapUsedMb: mb(m.heapUsed),
         heapTotalMb: mb(m.heapTotal),
@@ -99,8 +118,8 @@ async function watchdogTick() {
         const limitMb = mem.limitMb
         if (!limitMb || limitMb <= 0) return
 
-        const warnRatio = usesPyodide ? 0.94 : 0.85
-        const critRatio = usesPyodide ? 0.97 : 0.92
+        const warnRatio = usesPyodide ? 0.94 : 0.92
+        const critRatio = usesPyodide ? 0.97 : 0.96
         const ratio = mem.totalRssMb / limitMb
 
         if (ratio < warnRatio) {
@@ -129,18 +148,21 @@ async function watchdogTick() {
             }
 
             ;(globalThis as any).gc?.()
-            const restartedBot = await restartHeaviestNativeBot(
-                `общая память контейнера ${mem.totalRssMb} MB из ${limitMb} MB (${mem.usagePercent}%)`
-            )
-            if (!restartedBot) {
-                gwEvent({
-                    level: 'WARN',
-                    scope: 'Gateway',
-                    event: 'memory_high',
-                    message: `Высокое потребление памяти: ${mem.totalRssMb} MB из ${limitMb} MB (${mem.usagePercent}%)`,
-                    meta: mem,
-                    alert: true,
-                })
+            const afterGc = getMemorySnapshot(childrenRssMb)
+            if (afterGc.limitMb && afterGc.totalRssMb / afterGc.limitMb >= 0.94) {
+                const restartedBot = await restartHeaviestNativeBot(
+                    `общая память контейнера ${afterGc.totalRssMb} MB из ${limitMb} MB (${afterGc.usagePercent}%)`
+                )
+                if (!restartedBot) {
+                    gwEvent({
+                        level: 'WARN',
+                        scope: 'Gateway',
+                        event: 'memory_high',
+                        message: `Высокое потребление памяти: ${afterGc.totalRssMb} MB из ${limitMb} MB (${afterGc.usagePercent}%)`,
+                        meta: afterGc,
+                        alert: true,
+                    })
+                }
             }
             return
         }

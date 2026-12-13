@@ -20,7 +20,7 @@ export async function createApp(options: CreateAppOptions = {}) {
     const allowBotRuntime = options.allowBotRuntime !== false
 
     const app = Fastify({
-        logger: true,
+        logger: false,
         bodyLimit: 10 * 1024 * 1024,
     })
 

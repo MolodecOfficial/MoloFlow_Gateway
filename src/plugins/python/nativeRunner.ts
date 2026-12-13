@@ -458,6 +458,17 @@ export function readProcessRssMb(pid?: number): number | null {
     if (!pid || pid <= 0 || process.platform !== 'linux') {
         return null
     }
+    // Предпочитаем Pss (Proportional Set Size) из smaps_rollup:
+    // не считает общие .so-библиотеки (libpython/pydantic/ssl) дважды между несколькими ботами.
+    try {
+        const smaps = nodeFs.readFileSync(`/proc/${pid}/smaps_rollup`, 'utf8')
+        const pssMatch = smaps.match(/^Pss:\s*(\d+)\s*kB/m)
+        if (pssMatch) {
+            return Math.round(Number(pssMatch[1]) / 1024)
+        }
+    } catch {
+        // fallback to VmRSS
+    }
     try {
         const status = nodeFs.readFileSync(`/proc/${pid}/status`, 'utf8')
         const match = status.match(/^VmRSS:\s*(\d+)\s*kB/m)

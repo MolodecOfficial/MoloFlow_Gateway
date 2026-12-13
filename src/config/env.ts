@@ -63,7 +63,8 @@ const schema = z.object({
     GATEWAY_CACHE_DIR: z.string().trim().min(1).default(defaultCacheDir),
     GATEWAY_PREBAKED_NPM_DIR: z.string().trim().default('/opt/moloflow-npm'),
     GATEWAY_MEMORY_LIMIT_MB: z.coerce.number().int().min(0).default(0),
-    BOT_MAX_MEMORY_MB: z.coerce.number().int().min(0).default(180),
+    // 0 = без жёсткого лимита на отдельного бота (ориентируемся на реальный cgroup контейнера)
+    BOT_MAX_MEMORY_MB: z.coerce.number().int().min(0).default(0),
     GATEWAY_EXIT_ON_MEMORY: boolFromEnv(false),
 
     // Watchdog и восстановление ботов
