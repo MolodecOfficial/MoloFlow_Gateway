@@ -6,15 +6,18 @@ import nodeFs from 'node:fs'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import {env} from '../../config/env.js'
 import type {GatewayModuleBundle} from '../../database/mongo.js'
 import {normalizePkgName, STDLIB_IGNORED} from '../pyodideTransport.js'
 import {MOLOFLOW_DB_PY_SOURCE} from './moloflowDbSource.js'
 
 export const PY_RUNNER_WRAPPER = String.raw`# _molo_runner.py
 import asyncio
+import gc
 import inspect
 import json
 import os
+import signal
 import socket
 import sys
 import traceback
@@ -38,6 +41,12 @@ is_daemon = os.environ.get("MOLO_IS_DAEMON", "0") == "1"
 context_raw = os.environ.get("MOLO_CONTEXT_JSON", "{}")
 
 
+async def _periodic_gc():
+    while True:
+        await asyncio.sleep(300)
+        gc.collect()
+
+
 async def _run():
     ctx = json.loads(context_raw or "{}")
     target = os.path.join(work_dir, entry_file)
@@ -47,26 +56,42 @@ async def _run():
     import moloflow_db
     moloflow_db.db.configure(os.environ.get("MOLO_ENTERPRISE_ID", ""))
 
-    namespace = {
-        "__name__": "__molo_runner__",
-        "__file__": target,
-        "context": ctx,
-        "db": moloflow_db.db,
-    }
-    exec(compile(source, target, "exec"), namespace)
+    gc_task = asyncio.create_task(_periodic_gc()) if is_daemon else None
+    try:
+        namespace = {
+            "__name__": "__molo_runner__",
+            "__file__": target,
+            "context": ctx,
+            "db": moloflow_db.db,
+        }
+        exec(compile(source, target, "exec"), namespace)
 
-    entry_fn = namespace.get("main") or namespace.get("handler") or namespace.get("run")
-    if entry_fn and callable(entry_fn):
-        sig = inspect.signature(entry_fn)
-        res = entry_fn(ctx) if len(sig.parameters) > 0 else entry_fn()
-        if inspect.isawaitable(res):
-            res = await res
-        if not is_daemon:
-            payload = json.dumps({"ok": True, "result": res}, ensure_ascii=False, default=str)
-            print("\n__MOLO_RESULT__:" + payload, flush=True)
-    elif is_daemon:
-        while True:
-            await asyncio.sleep(3600)
+        entry_fn = namespace.get("main") or namespace.get("handler") or namespace.get("run")
+        if entry_fn and callable(entry_fn):
+            sig = inspect.signature(entry_fn)
+            res = entry_fn(ctx) if len(sig.parameters) > 0 else entry_fn()
+            if inspect.isawaitable(res):
+                res = await res
+            if not is_daemon:
+                payload = json.dumps({"ok": True, "result": res}, ensure_ascii=False, default=str)
+                print("\n__MOLO_RESULT__:" + payload, flush=True)
+        elif is_daemon:
+            while True:
+                await asyncio.sleep(3600)
+    finally:
+        if gc_task:
+            gc_task.cancel()
+
+
+def _handle_sigterm(_signum, _frame):
+    raise KeyboardInterrupt()
+
+
+if hasattr(signal, "SIGTERM"):
+    try:
+        signal.signal(signal.SIGTERM, _handle_sigterm)
+    except Exception:
+        pass
 
 
 if __name__ == "__main__":
@@ -93,12 +118,29 @@ export function findPythonExecutable(): string | null {
     }
 
     const envBin = String(process.env.PYTHON_BIN || '').trim()
+    const venvCandidates = process.platform === 'win32'
+        ? [
+            path.resolve(process.cwd(), '.venv', 'Scripts', 'python.exe'),
+        ]
+        : [
+            '/opt/moloflow-py/bin/python',
+            path.resolve(process.cwd(), '.venv', 'bin', 'python'),
+            '/usr/bin/python3',
+        ]
     const defaults = process.platform === 'win32'
         ? ['python', 'python3', 'py']
         : ['python3', 'python']
-    const candidates = envBin ? [envBin, ...defaults] : defaults
 
+    const candidates = [
+        ...(envBin ? [envBin] : []),
+        ...venvCandidates.filter(p => nodeFs.existsSync(p)),
+        ...defaults,
+    ]
+
+    const seen = new Set<string>()
     for (const cmd of candidates) {
+        if (!cmd || seen.has(cmd)) continue
+        seen.add(cmd)
         try {
             const res = spawnSync(cmd, ['--version'], {timeout: 3000, encoding: 'utf8'})
             if (res.status === 0 && (res.stdout.includes('Python 3') || res.stderr.includes('Python 3'))) {
@@ -268,29 +310,95 @@ async function runPipCommand(pyBin: string, args: string[], pushLog: (msg: strin
     })
 }
 
+const CHECK_INSTALLED_PY = `
+import importlib.metadata as md, json, re, sys
+deps_dir = sys.argv[1]
+specs = json.loads(sys.argv[2])
+if deps_dir and deps_dir not in sys.path:
+    sys.path.insert(0, deps_dir)
+
+def norm(n):
+    return re.sub(r'[-_.]+', '-', n.strip().lower())
+
+installed = {}
+for dist in md.distributions():
+    name = dist.metadata.get('Name') if dist.metadata else None
+    if name:
+        installed[norm(name)] = str(dist.version or '')
+
+missing = []
+for raw in specs:
+    s = raw.strip()
+    if not s or s.startswith(('http://', 'https://', 'git+')):
+        missing.append(s)
+        continue
+    m = re.match(r'^([A-Za-z0-9._-]+)(?:\\[[^\\]]*\\])?(.*)$', s)
+    if not m:
+        missing.append(s)
+        continue
+    pkg = norm(m.group(1))
+    constraint = (m.group(2) or '').strip()
+    ver = installed.get(pkg)
+    if not ver:
+        missing.append(s)
+        continue
+    if constraint.startswith('=='):
+        wanted = constraint[2:].strip()
+        if wanted and ver != wanted:
+            missing.append(s)
+
+print(json.dumps(missing))
+`.trim()
+
+function findMissingPipSpecs(pyBin: string, specs: string[], depsDir: string): string[] {
+    try {
+        const res = spawnSync(pyBin, ['-c', CHECK_INSTALLED_PY, depsDir, JSON.stringify(specs)], {
+            timeout: 8000,
+            encoding: 'utf8',
+        })
+        if (res.status === 0 && res.stdout) {
+            const parsed = JSON.parse(res.stdout.trim())
+            if (Array.isArray(parsed)) return parsed.map(String)
+        }
+    } catch {
+        // fallback: install all specs
+    }
+    return specs
+}
+
 export async function installNativeDependencies(
     pyBin: string,
     workDir: string,
     deps: Record<string, string> | Map<string, string> | undefined | null,
     pushLog: (msg: string) => void
 ): Promise<string> {
-    const depsDir = path.join(workDir, '_site_packages')
     const reqPath = path.join(workDir, 'requirements.txt')
     const specs = buildNativePipSpecs(deps, reqPath)
 
     if (!specs.length) {
-        return depsDir
+        return ''
     }
 
-    const hash = crypto.createHash('sha1').update([...specs].sort().join('|')).digest('hex').slice(0, 16)
+    const sortedSpecs = [...specs].sort()
+    const hash = crypto.createHash('sha1').update(`${pyBin}|${sortedSpecs.join('|')}`).digest('hex').slice(0, 16)
+    const depsDir = path.join(env.GATEWAY_CACHE_DIR, 'py_deps', hash)
     const markerPath = path.join(depsDir, '.molo_deps_hash')
 
     if (installedNativeDirs.get(depsDir) === hash) {
         return depsDir
     }
+
+    // 1. Быстрая проверка: если все пакеты уже есть в образе (/opt/moloflow-py / .venv) или в кэше — pip не запускаем вообще!
+    const missing = findMissingPipSpecs(pyBin, sortedSpecs, depsDir)
+    if (missing.length === 0) {
+        installedNativeDirs.set(depsDir, hash)
+        pushLog(`[Gateway] Зависимости Python уже готовы (${sortedSpecs.length} шт.) — запуск без pip`)
+        return nodeFs.existsSync(depsDir) ? depsDir : ''
+    }
+
     try {
         const saved = await fs.readFile(markerPath, 'utf8')
-        if (saved.trim() === hash) {
+        if (saved.trim() === hash && findMissingPipSpecs(pyBin, sortedSpecs, depsDir).length === 0) {
             installedNativeDirs.set(depsDir, hash)
             return depsDir
         }
@@ -303,7 +411,7 @@ export async function installNativeDependencies(
 
     const job = (async () => {
         await fs.mkdir(depsDir, {recursive: true})
-        pushLog(`[Gateway] Установка зависимостей через pip (${specs.join(', ')})...`)
+        pushLog(`[Gateway] Доустановка недостающих зависимостей pip (${missing.join(', ')})...`)
 
         const pipArgs = [
             '-m', 'pip', 'install',
@@ -311,8 +419,7 @@ export async function installNativeDependencies(
             '--disable-pip-version-check',
             '--prefer-binary',
             '--target', depsDir,
-            '--upgrade',
-            ...specs,
+            ...missing,
         ]
 
         let res = await runPipCommand(pyBin, pipArgs, pushLog)
@@ -326,7 +433,7 @@ export async function installNativeDependencies(
         if (res.code === 0) {
             await fs.writeFile(markerPath, hash, 'utf8')
             installedNativeDirs.set(depsDir, hash)
-            pushLog('[Gateway] Все зависимости pip успешно установлены.')
+            pushLog('[Gateway] Недостающие зависимости pip установлены и закэшированы.')
         } else {
             pushLog(`[Gateway] Ошибка pip (код ${res.code}): ${res.stderr.trim().slice(-600)}`)
         }

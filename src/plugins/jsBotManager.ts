@@ -2,6 +2,7 @@
 import crypto from 'node:crypto'
 import {Worker} from 'node:worker_threads'
 import {ObjectId} from 'mongodb'
+import {shouldRunBotOnThisInstance} from '../config/env.js'
 import {type GatewayModuleBundle, getEndpoints, getTenantDb} from '../database/mongo.js'
 import {executeGatewayMoloDbOp} from '../routes/molodb.js'
 import {extractModuleEnv} from './envParser.js'
@@ -351,7 +352,8 @@ export async function startGatewayJsBot(
     opts?: { isRevive?: boolean }
 ): Promise<ManagedJsBot> {
     const key = botKey(bundle.enterpriseId, bundle.moduleId)
-    if (!isBotLeader()) {
+    if (!isBotLeader() || !shouldRunBotOnThisInstance(bundle.enterpriseId, slug)) {
+        const filteredOut = isBotLeader() && !shouldRunBotOnThisInstance(bundle.enterpriseId, slug)
         return {
             key,
             enterpriseId: bundle.enterpriseId,
@@ -364,10 +366,12 @@ export async function startGatewayJsBot(
             startedAt: Date.now(),
             lastHeartbeat: Date.now(),
             restartCount: 0,
-            logs: [`[Gateway] Инстанс не является лидером — JS-бот запускается только на ведущем сервере`],
+            logs: [filteredOut
+                ? `[Gateway] JS-бот «${slug}» исключён фильтром GATEWAY_BOT_SLUGS / GATEWAY_EXCLUDE_SLUGS на этом инстансе`
+                : `[Gateway] Инстанс не является лидером — JS-бот запускается только на ведущем сервере`],
             manuallyStopped: false,
             entryOverride,
-            lastError: 'standby',
+            lastError: filteredOut ? 'filtered' : 'standby',
         }
     }
 
@@ -752,7 +756,9 @@ export async function ensureGatewayJsBotsAlive(force = false): Promise<{ checked
                 .toArray()
 
             const publishedKeys = new Set(
-                published.filter(ep => ep.enterpriseId && ep.moduleId).map(ep => botKey(ep.enterpriseId, String(ep.moduleId)))
+                published
+                    .filter(ep => ep.enterpriseId && ep.moduleId && shouldRunBotOnThisInstance(ep.enterpriseId, ep.slug))
+                    .map(ep => botKey(ep.enterpriseId, String(ep.moduleId)))
             )
 
             for (const bot of [...activeJsBots.values()]) {
@@ -764,6 +770,7 @@ export async function ensureGatewayJsBotsAlive(force = false): Promise<{ checked
             for (const ep of published) {
                 if (!isBotLeader()) break
                 if (!ep.enterpriseId || !ep.moduleId) continue
+                if (!shouldRunBotOnThisInstance(ep.enterpriseId, ep.slug)) continue
                 const fmt = ep.format || 'js'
                 if (fmt !== 'js' && fmt !== 'ts') continue
 

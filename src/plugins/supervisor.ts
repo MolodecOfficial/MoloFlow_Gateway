@@ -1,6 +1,6 @@
 // src/plugins/supervisor.ts
 import nodeFs from 'node:fs'
-import {env} from '../config/env.js'
+import {env, getBotFilterSummary} from '../config/env.js'
 import {
     getClusterLeaseDoc,
     INSTANCE_ID,
@@ -20,6 +20,7 @@ import {
 import {
     checkActiveBotsInMemory,
     ensureGatewayBotsAlive,
+    findPythonExecutable,
     getAllGatewayBotsDetails,
     getAllGatewayBotsSummary,
     initGatewayPythonBots,
@@ -261,12 +262,29 @@ export async function startSupervisor(opts: { closeServer?: () => Promise<void> 
         ? `${limitMb} MB (${env.GATEWAY_MEMORY_LIMIT_MB > 0 ? 'из .env' : 'авто из cgroup'})`
         : 'без лимита контейнера'
 
+    const pyBin = findPythonExecutable()
+    const pyLabel = pyBin ? `native-python (${pyBin})` : 'node-pyodide (fallback — установите Python 3 / Dockerfile)'
+    const botFilter = getBotFilterSummary()
+    const filterParts: string[] = []
+    if (botFilter.onlySlugs.length) filterParts.push(`only=${botFilter.onlySlugs.join(',')}`)
+    if (botFilter.excludeSlugs.length) filterParts.push(`exclude=${botFilter.excludeSlugs.join(',')}`)
+    if (botFilter.onlyEnterprises.length) filterParts.push(`ent=${botFilter.onlyEnterprises.join(',')}`)
+    const filterLabel = filterParts.length ? `, фильтр ботов: ${filterParts.join(' ')}` : ''
+
     gwEvent({
         level: 'INFO',
         scope: 'Gateway',
         event: 'gateway_start',
-        message: `Шлюз запущен (порт ${env.PORT}, режим: ${env.GATEWAY_CLUSTER_MODE ? 'cluster' : 'standalone'}, лимит памяти: ${limitLabel})`,
-        meta: {port: env.PORT, clusterMode: env.GATEWAY_CLUSTER_MODE, limitMb: limitMb || null},
+        message: `Шлюз запущен (порт ${env.PORT}, движок: ${pyLabel}, режим: ${env.GATEWAY_CLUSTER_MODE ? 'cluster' : 'standalone'}, лимит памяти: ${limitLabel}${filterLabel})`,
+        meta: {
+            port: env.PORT,
+            pythonEngine: pyBin ? 'native-python' : 'node-pyodide',
+            pythonBin: pyBin,
+            cacheDir: env.GATEWAY_CACHE_DIR,
+            botFilter,
+            clusterMode: env.GATEWAY_CLUSTER_MODE,
+            limitMb: limitMb || null,
+        },
         alert: true,
     })
 

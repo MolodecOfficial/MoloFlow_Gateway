@@ -1,11 +1,12 @@
 // src/app.ts
 import Fastify from 'fastify'
 import cors from '@fastify/cors'
+import {env, getBotFilterSummary} from './config/env.js'
 import {checkMongoHealth} from './database/mongo.js'
 import {verifyPublishKey} from './plugins/auth.js'
 import {ensureGatewayJsBotsAlive} from './plugins/jsBotManager.js'
 import {isBotLeader} from './plugins/leader.js'
-import {isInitialBootCompleted, triggerBackgroundReconcile} from './plugins/pythonManager.js'
+import {findPythonExecutable, isInitialBootCompleted, triggerBackgroundReconcile} from './plugins/pythonManager.js'
 import {getCombinedBotsSummary, getDiagnosticsReport, getSupervisorInfo} from './plugins/supervisor.js'
 import {molodbRoutes} from './routes/molodb.js'
 import {publicRoutes} from './routes/public.js'
@@ -54,17 +55,21 @@ export async function createApp(options: CreateAppOptions = {}) {
 
         const memUsage = supervisor.memory.usagePercent ?? 0
         const memCritical = memUsage >= 97
-        const healthy = mongo.connected && !hasBotFailure && !memCritical
+        // Возвращаем 503 только при реальной потере MongoDB, чтобы балансировщик Enzonic
+        // не снимал живой контейнер с трафика (503 NO_CAPACITY) при высокой памяти Pyodide или прогреве ботов
+        const healthy = mongo.connected
 
         const status = !mongo.connected
             ? 'db_error'
             : memCritical
-                ? 'memory_critical'
+                ? 'memory_high'
                 : allowBotRuntime && !bootCompleted && supervisor.role === 'leader'
                     ? 'starting'
                     : hasBotFailure
                         ? 'degraded'
                         : 'ok'
+
+        const pyBin = findPythonExecutable()
 
         return reply.code(healthy ? 200 : 503).send({
             success: healthy,
@@ -73,6 +78,12 @@ export async function createApp(options: CreateAppOptions = {}) {
             uptime: Math.floor(process.uptime()),
             instance: supervisor.instanceId,
             role: supervisor.role,
+            runtime: {
+                pythonEngine: pyBin ? 'native-python' : 'node-pyodide',
+                pythonBin: pyBin,
+                cacheDir: env.GATEWAY_CACHE_DIR,
+                botFilter: getBotFilterSummary(),
+            },
             supervisor,
             mongo,
             bots,

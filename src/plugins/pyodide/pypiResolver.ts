@@ -1,7 +1,7 @@
 // src/plugins/pyodide/pypiResolver.ts
 import fs from 'node:fs/promises'
-import os from 'node:os'
 import path from 'node:path'
+import {env} from '../../config/env.js'
 
 export const PYODIDE_NATIVE_PACKAGES = new Set([
     'pydantic',
@@ -105,7 +105,7 @@ export function getPyodidePythonVersion(py: any): number[] {
 }
 
 const metaCache = new Map<string, { at: number; data: any }>()
-const WHEEL_CACHE_DIR = path.join(os.tmpdir(), 'moloflow_pypi_wheels')
+const WHEEL_CACHE_DIR = path.join(env.GATEWAY_CACHE_DIR, 'pypi_wheels')
 const ramWheelFallback = new Map<string, Uint8Array>()
 
 function parseVersion(ver: string): number[] | null {

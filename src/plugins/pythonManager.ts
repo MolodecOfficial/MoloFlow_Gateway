@@ -6,7 +6,7 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import {ObjectId} from 'mongodb'
-import {env} from '../config/env.js'
+import {env, shouldRunBotOnThisInstance} from '../config/env.js'
 import {connectDatabase, type GatewayModuleBundle, getEndpoints, getTenantDb} from '../database/mongo.js'
 import {createInternalDbToken, executeGatewayMoloDbOp} from '../routes/molodb.js'
 import {extractModuleEnv} from './envParser.js'
@@ -495,7 +495,8 @@ export async function startGatewayPythonBot(
     const key = botKey(bundle.enterpriseId, bundle.moduleId)
     const isRestart = Boolean(opts?.isRevive || opts?.isRestart)
 
-    if (!isBotLeader()) {
+    if (!isBotLeader() || !shouldRunBotOnThisInstance(bundle.enterpriseId, slug)) {
+        const filteredOut = isBotLeader() && !shouldRunBotOnThisInstance(bundle.enterpriseId, slug)
         return {
             key,
             runId: '',
@@ -510,10 +511,12 @@ export async function startGatewayPythonBot(
             lastHeartbeat: Date.now(),
             restartCount: 0,
             restartTimestamps: [],
-            logs: ['[Gateway] Инстанс в режиме standby — запуск ботов только на лидере'],
+            logs: [filteredOut
+                ? `[Gateway] Бот «${slug}» исключён фильтром GATEWAY_BOT_SLUGS / GATEWAY_EXCLUDE_SLUGS на этом инстансе`
+                : '[Gateway] Инстанс в режиме standby — запуск ботов только на лидере'],
             manuallyStopped: false,
             entryOverride,
-            lastError: 'standby',
+            lastError: filteredOut ? 'filtered' : 'standby',
         }
     }
 
@@ -978,7 +981,20 @@ export async function checkActiveBotsInMemory(): Promise<{ childrenRssMb: number
                 }
                 const rss = readProcessRssMb(bot.pid)
                 bot.memoryMb = rss
-                if (rss) childrenRssMb += rss
+                if (rss) {
+                    childrenRssMb += rss
+                    if (env.BOT_MAX_MEMORY_MB > 0 && rss > env.BOT_MAX_MEMORY_MB) {
+                        gwEvent({
+                            level: 'WARN',
+                            scope: `Bot:${bot.slug}`,
+                            event: 'py_bot_memory_limit',
+                            message: `Бот «${bot.name}» превысил лимит памяти (${rss} MB > ${env.BOT_MAX_MEMORY_MB} MB) — мягкий перезапуск процесса для сброса RAM`,
+                            meta: {rssMb: rss, limitMb: env.BOT_MAX_MEMORY_MB},
+                            alert: true,
+                        })
+                        void restartGatewayPythonBot(bot.enterpriseId, bot.moduleId, `превышение памяти (${rss} MB)`)
+                    }
+                }
             }
         } else {
             usesPyodide = true
@@ -1063,7 +1079,7 @@ export async function ensureGatewayBotsAlive(force = false): Promise<{
 
             const publishedKeys = new Set(
                 published
-                    .filter(ep => ep.enterpriseId && ep.moduleId)
+                    .filter(ep => ep.enterpriseId && ep.moduleId && shouldRunBotOnThisInstance(ep.enterpriseId, ep.slug))
                     .map(ep => botKey(ep.enterpriseId, String(ep.moduleId)))
             )
 
@@ -1076,6 +1092,7 @@ export async function ensureGatewayBotsAlive(force = false): Promise<{
             for (const ep of published) {
                 if (!isBotLeader()) break
                 if (!ep.enterpriseId || !ep.moduleId) continue
+                if (!shouldRunBotOnThisInstance(ep.enterpriseId, ep.slug)) continue
                 const key = botKey(ep.enterpriseId, String(ep.moduleId))
                 const existing = activeBots.get(key)
 
@@ -1103,6 +1120,8 @@ export async function ensureGatewayBotsAlive(force = false): Promise<{
                 checked++
                 revived++
                 await startGatewayPythonBot(bundle, ep.slug, ep.file, {isRevive: Boolean(existing)})
+                // Лёгкая пауза между стартами, чтобы несколько ботов не давали пиковый скачок RAM/CPU одновременно
+                await new Promise(r => setTimeout(r, 400))
             }
         } catch (err: any) {
             gwLog('ERROR', 'Gateway', `Ошибка сверки Python-ботов: ${err?.message || err}`)

@@ -2,9 +2,10 @@
 // Изолированная установка и кэширование npm-зависимостей для JS/TS-модулей на шлюзе.
 import {spawn} from 'node:child_process'
 import crypto from 'node:crypto'
+import nodeFs from 'node:fs'
 import fs from 'node:fs/promises'
-import os from 'node:os'
 import path from 'node:path'
+import {env} from '../config/env.js'
 
 const installedHashes = new Map<string, string>()
 const inflight = new Map<string, Promise<string | null>>()
@@ -63,8 +64,28 @@ async function runNpmInstall(cwd: string): Promise<void> {
     })
 }
 
+function allSatisfiedInPrebaked(deps: Record<string, string>, prebakedDir: string): boolean {
+    if (!prebakedDir) return false
+    const nmDir = path.join(prebakedDir, 'node_modules')
+    if (!nodeFs.existsSync(nmDir)) return false
+
+    for (const [pkg, ver] of Object.entries(deps)) {
+        const pkgJsonPath = path.join(nmDir, ...pkg.split('/'), 'package.json')
+        if (!nodeFs.existsSync(pkgJsonPath)) return false
+        if (ver && ver !== 'latest' && ver !== '*' && !ver.startsWith('^') && !ver.startsWith('~')) {
+            try {
+                const parsed = JSON.parse(nodeFs.readFileSync(pkgJsonPath, 'utf8'))
+                if (parsed?.version && parsed.version !== ver) return false
+            } catch {
+                return false
+            }
+        }
+    }
+    return true
+}
+
 export async function ensureModuleNpmDeps(
-    cacheKey: string,
+    _cacheKey: string,
     rawDeps: Record<string, string> | Map<string, string> | null | undefined,
     forceReinstall = false
 ): Promise<string | null> {
@@ -72,12 +93,18 @@ export async function ensureModuleNpmDeps(
     const keys = Object.keys(deps)
     if (!keys.length) return null
 
-    const safeKey = String(cacheKey || 'default').replace(/[^a-zA-Z0-9_-]/g, '_')
-    const dir = path.join(os.tmpdir(), 'moloflow_gateway_npm', safeKey)
+    // 1. Если все зависимости уже предзагружены в образ (например, grammy в /opt/moloflow-npm) — npm install не нужен
+    if (!forceReinstall && allSatisfiedInPrebaked(deps, env.GATEWAY_PREBAKED_NPM_DIR)) {
+        return env.GATEWAY_PREBAKED_NPM_DIR
+    }
+
+    // 2. Общий дедуплицированный кэш по хэшу зависимостей (одинаковые пакеты ставятся 1 раз на все модули)
     const depsHash = hashDeps(deps)
+    const hashKey = depsHash.slice(0, 16)
+    const dir = path.join(env.GATEWAY_CACHE_DIR, 'npm_deps', hashKey)
 
     if (!forceReinstall) {
-        if (installedHashes.get(safeKey) === depsHash) {
+        if (installedHashes.get(hashKey) === depsHash) {
             return dir
         }
         try {
@@ -86,7 +113,7 @@ export async function ensureModuleNpmDeps(
                 fs.stat(path.join(dir, 'node_modules'))
             ])
             if (savedHash.trim() === depsHash && nmStat.isDirectory()) {
-                installedHashes.set(safeKey, depsHash)
+                installedHashes.set(hashKey, depsHash)
                 return dir
             }
         } catch {
@@ -94,7 +121,7 @@ export async function ensureModuleNpmDeps(
         }
     }
 
-    const running = inflight.get(safeKey)
+    const running = inflight.get(hashKey)
     if (running && !forceReinstall) return running
 
     const job = (async () => {
@@ -109,12 +136,12 @@ export async function ensureModuleNpmDeps(
         )
         await runNpmInstall(dir)
         await fs.writeFile(path.join(dir, '.deps-hash'), depsHash, 'utf8')
-        installedHashes.set(safeKey, depsHash)
+        installedHashes.set(hashKey, depsHash)
         return dir
     })().finally(() => {
-        inflight.delete(safeKey)
+        inflight.delete(hashKey)
     })
 
-    inflight.set(safeKey, job)
+    inflight.set(hashKey, job)
     return job
 }

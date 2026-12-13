@@ -1,0 +1,18 @@
+# Конфигурация Nixpacks (если Enzonic / Railway / Coolify собирает без Dockerfile):
+# ставит Node.js 20 + нативный Python 3.12 и один раз прогревает базовые зависимости ботов в .venv.
+
+[phases.setup]
+nixPkgs = ["nodejs_20", "python312", "python312Packages.pip"]
+
+[phases.install]
+cmds = [
+  "npm ci",
+  "python3 -m venv .venv",
+  ".venv/bin/pip install --no-cache-dir --disable-pip-version-check --prefer-binary -r requirements.base.txt"
+]
+
+[phases.build]
+cmds = ["npm run build"]
+
+[start]
+cmd = "node --expose-gc --max-old-space-size=160 dist/server.js"

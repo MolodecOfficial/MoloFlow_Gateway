@@ -1,0 +1,10 @@
+# Базовые зависимости для Python-ботов MoloFlow Gateway.
+# Предварительно ставятся один раз на этапе сборки образа (Dockerfile / nixpacks.toml),
+# чтобы при запуске и перезапуске ботов pip не тратил RAM и время на повторную установку.
+aiogram>=3.13,<4
+aiohttp>=3.9
+discord.py>=2.4
+python-dotenv>=1.0
+requests>=2.31
+httpx>=0.27
+pydantic>=2.7

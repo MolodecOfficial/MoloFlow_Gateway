@@ -1,4 +1,5 @@
 import dotenv from 'dotenv'
+import os from 'node:os'
 import path from 'node:path'
 import {fileURLToPath} from 'node:url'
 import {z} from 'zod'
@@ -27,6 +28,17 @@ const optionalUrlFromEnv = z.preprocess(
     z.string().url().optional()
 )
 
+const csvListFromEnv = z.preprocess((val) => {
+    if (!val) return []
+    if (Array.isArray(val)) return val.map(v => String(v).trim().toLowerCase()).filter(Boolean)
+    return String(val)
+        .split(',')
+        .map(v => v.trim().toLowerCase())
+        .filter(Boolean)
+}, z.array(z.string()))
+
+const defaultCacheDir = path.join(os.tmpdir(), 'moloflow_gateway_cache')
+
 const schema = z.object({
     PORT: z.coerce.number().int().positive().default(4000),
     HOST: z.string().default('0.0.0.0'),
@@ -41,9 +53,17 @@ const schema = z.object({
     GATEWAY_LEASE_TTL_SEC: z.coerce.number().int().min(15).max(300).default(45),
     GATEWAY_BOTS_ENABLED: boolFromEnv(true),
 
-    // Движок и память (0 = автоопределение лимита из cgroup)
+    // Шардирование ботов между отдельными сервисами/потоками Enzonic
+    GATEWAY_BOT_SLUGS: csvListFromEnv.default([]),
+    GATEWAY_EXCLUDE_SLUGS: csvListFromEnv.default([]),
+    GATEWAY_ENTERPRISE_IDS: csvListFromEnv.default([]),
+
+    // Движок, кэш зависимостей и память (0 = автоопределение лимита из cgroup)
     GATEWAY_PYTHON_ENGINE: z.enum(['auto', 'native', 'pyodide']).default('auto'),
+    GATEWAY_CACHE_DIR: z.string().trim().min(1).default(defaultCacheDir),
+    GATEWAY_PREBAKED_NPM_DIR: z.string().trim().default('/opt/moloflow-npm'),
     GATEWAY_MEMORY_LIMIT_MB: z.coerce.number().int().min(0).default(0),
+    BOT_MAX_MEMORY_MB: z.coerce.number().int().min(0).default(180),
     GATEWAY_EXIT_ON_MEMORY: boolFromEnv(false),
 
     // Watchdog и восстановление ботов
@@ -68,3 +88,32 @@ if (!result.success) {
 }
 
 export const env = result.data
+
+const onlySlugsSet = new Set(env.GATEWAY_BOT_SLUGS)
+const excludeSlugsSet = new Set(env.GATEWAY_EXCLUDE_SLUGS)
+const onlyEnterprisesSet = new Set(env.GATEWAY_ENTERPRISE_IDS)
+
+export function shouldRunBotOnThisInstance(enterpriseId: string, slug: string): boolean {
+    if (!env.GATEWAY_BOTS_ENABLED) return false
+    const cleanEnt = String(enterpriseId || '').trim().toLowerCase()
+    const cleanSlug = String(slug || '').trim().toLowerCase().replace(/^\/+|\/+$/g, '')
+
+    if (onlyEnterprisesSet.size > 0 && !onlyEnterprisesSet.has(cleanEnt)) {
+        return false
+    }
+    if (onlySlugsSet.size > 0 && !onlySlugsSet.has(cleanSlug)) {
+        return false
+    }
+    if (excludeSlugsSet.size > 0 && excludeSlugsSet.has(cleanSlug)) {
+        return false
+    }
+    return true
+}
+
+export function getBotFilterSummary() {
+    return {
+        onlySlugs: env.GATEWAY_BOT_SLUGS,
+        excludeSlugs: env.GATEWAY_EXCLUDE_SLUGS,
+        onlyEnterprises: env.GATEWAY_ENTERPRISE_IDS,
+    }
+}
